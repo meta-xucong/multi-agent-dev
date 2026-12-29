@@ -1,12 +1,29 @@
 #!/usr/bin/env python3
 """Fenced namespace leases for controller-owned task execution."""
 from __future__ import annotations
-import time, uuid
+import json, time, uuid
 from typing import Any
 from state_store import StateStore, StateError, LeaseError
+from parallel_manifest import validate_path
 
 ACTIVE="ACTIVE"; EXPIRED="EXPIRED"; REVOKED="REVOKED"; RELEASED="RELEASED"
 DEFAULT_TTL=90; HEARTBEAT_INTERVAL=20
+
+def _overlap(left, right):
+    for raw_a in left:
+        for raw_b in right:
+            a, b = validate_path(raw_a).casefold(), validate_path(raw_b).casefold()
+            if "." in (a, b) or a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+                return True
+    return False
+
+
+def conflicts(left, right):
+    if left["sandbox_mode"] == right["sandbox_mode"] == "workspace-write":
+        return True
+    return (_overlap(left["write_set"], right["read_set"])
+            or _overlap(right["write_set"], left["read_set"]))
+
 
 class LeaseStore:
     def __init__(self, state: StateStore): self.state=state
@@ -21,7 +38,7 @@ class LeaseStore:
             if controller_epoch!=self.state.current_controller_epoch(): raise LeaseError("stale controller epoch")
             task=self.state.db.execute("SELECT state,revision FROM tasks WHERE task_id=? AND run_id=?",(task_id,run_id)).fetchone()
             if not task: raise StateError("unknown task")
-            task_spec=__import__("json").loads(self.state.db.execute("SELECT spec_json FROM tasks WHERE task_id=?",(task_id,)).fetchone()["spec_json"])
+            task_spec=json.loads(self.state.db.execute("SELECT spec_json FROM tasks WHERE task_id=?",(task_id,)).fetchone()["spec_json"])
             declared_names=set(task_spec.get("namespace") or ("task:"+task_id,))
             if set(names)!=declared_names: raise LeaseError("lease namespaces must match frozen TaskSpec")
             placeholders=",".join("?" for _ in names)
@@ -39,6 +56,16 @@ class LeaseStore:
                 raise LeaseError("expired lease requires stop evidence")
             if active_conflict: raise LeaseError("namespace already leased")
             if task["state"] not in {"PLANNED","RETRYABLE"}: raise LeaseError("task is not dispatchable; stop evidence required for UNKNOWN")
+            # Enforce exclusivity under the same write lock as lease acquisition.
+            # A timed-out worker still occupies its slot until stop is confirmed.
+            held = self.state.db.execute(
+                "SELECT DISTINCT t.spec_json FROM tasks t JOIN leases l ON l.task_id=t.task_id "
+                "WHERE l.status IN ('ACTIVE','EXPIRED','REVOKED')"
+            )
+            for row in held:
+                spec = json.loads(row["spec_json"])
+                if conflicts(task_spec, spec) or set(names).intersection(spec["namespace"]):
+                    raise LeaseError("conflicting worker is active or awaiting stop evidence")
             leases=[]
             for namespace in names:
                 lease_id=str(uuid.uuid4()); fence=int(self.state.db.execute("SELECT COALESCE(MAX(fencing_token),0)+1 FROM leases WHERE namespace=?",(namespace,)).fetchone()[0])
@@ -76,7 +103,7 @@ class LeaseStore:
 
     def release_bundle(self, task_id: str, owner: str, controller_epoch: int, fencing_tokens: dict[str,int], stop_evidence: dict[str,str], expected_revisions: dict[str,int]|None=None):
         if expected_revisions is None: raise LeaseError("expected lease revision bundle is required")
-        if not stop_evidence or any(not str(value).strip() for value in stop_evidence.values()): raise LeaseError("stop evidence required")
+        if not stop_evidence or any(not isinstance(value, str) or not value.strip() for value in stop_evidence.values()): raise LeaseError("stop evidence required")
         self.state._begin()
         try:
             if controller_epoch!=self.state.current_controller_epoch(): raise LeaseError("controller epoch is stale")
@@ -109,7 +136,7 @@ class LeaseStore:
 
     def confirm_stop_bundle(self, task_id: str, stop_evidence: dict[str,str], actor: str, controller_epoch: int, fencing_tokens: dict[str,int], expected_revisions: dict[str,int]|None=None):
         if expected_revisions is None: raise LeaseError("expected stop lease revision bundle is required")
-        if not stop_evidence or any(not str(value).strip() for value in stop_evidence.values()): raise LeaseError("stop evidence required")
+        if not stop_evidence or any(not isinstance(value, str) or not value.strip() for value in stop_evidence.values()): raise LeaseError("stop evidence required")
         self.state._begin()
         try:
             if controller_epoch!=self.state.current_controller_epoch(): raise LeaseError("controller epoch is stale")
@@ -129,6 +156,7 @@ class LeaseStore:
                 self.state.db.execute("UPDATE tasks SET state=?,lease_id=NULL,owner=NULL,revision=revision+1 WHERE task_id=? AND revision=?",("PLANNED",task_id,task["revision"]))
                 self.state._event(task["run_id"],task_id,int(task["revision"])+1,"controller",task["state"],"PLANNED","stop_confirmed",{"lease_ids":lease_ids})
             elif task:
+                self.state.db.execute("UPDATE tasks SET lease_id=NULL,owner=NULL WHERE task_id=?", (task_id,))
                 self.state._event(task["run_id"],task_id,int(task["revision"]),"controller",task["state"],task["state"],"stop_confirmed",{"lease_ids":lease_ids})
             self.state._finish(True); return {"task_id":task_id,"status":RELEASED,"lease_ids":lease_ids}
         except Exception:
@@ -138,6 +166,14 @@ class LeaseStore:
     def confirm_stop(self, lease_id: str, stop_evidence: str, actor: str, controller_epoch: int, fencing_token: int, expected_revision: int|None=None):
         row=self._get(lease_id)
         return self.confirm_stop_bundle(row["task_id"],{lease_id:stop_evidence},actor,controller_epoch,{lease_id:fencing_token},{lease_id:expected_revision} if expected_revision is not None else None)
+
+    def outstanding(self, run_id: str):
+        rows = self.state.db.execute(
+            "SELECT task_id,namespace,lease_id,owner,controller_epoch,revision,fencing_token,expires_at,status "
+            "FROM leases WHERE run_id=? AND status IN ('ACTIVE','EXPIRED','REVOKED') ORDER BY task_id,namespace",
+            (run_id,),
+        )
+        return [dict(row) for row in rows]
 
     def expire(self):
         now=int(time.time()); self.state._begin()

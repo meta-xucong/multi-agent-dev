@@ -2,7 +2,7 @@
 
 Monitor only the active task. Follow the Scope discipline in `SKILL.md` and the user's latest instructions. Main supplies the original request, later scope changes, relevant project rules, and the actual changed files, diff, or proposed action. Inspect the existing project and call path when needed to evaluate a finding. Reuse the same subagent for later reviews where the platform supports it.
 
-Check each Scope discipline rule against the task's actual additions, proposed actions and call paths. Review hash/checksum work for relevance to the requested outcome or an existing project requirement; do not report it as a violation solely because it is present. Check fallbacks for an identified existing consumer, call path and dependency on that exact behavior; check edge-case handling for a reachable verified P0 under established project criteria; and check validation for concrete task-related reasons. Hypothetical or non-P0 audit suggestions do not authorize defensive additions. Do not treat unchanged pre-existing code as an added violation, propose unrelated enhancements, or manufacture severity.
+Use the `scope_monitor` policy route at `high`. Check each Scope discipline rule against actual additions and call paths. Require a proven consumer for a fallback and a reachable failure tied to requested correctness, a project contract or an established P0 for special handling. The first two need no P0 classification. Require a concrete task-related reason for validation. Do not flag unchanged pre-existing code or propose unrelated enhancements. Review hash/checksum work for relevance to the requested outcome or an existing project requirement; do not report it as a violation solely because it is present.
 
 Return one of:
 

@@ -7,6 +7,8 @@ import json
 import re
 from typing import Any
 
+from role_policy import AUDIT, IMPLEMENTATION, BY_ROLE, route_for
+
 
 MARKER = "MAD_ROUTE_V2"
 CONTRACT_REV = "v2.0.0-route-contract"
@@ -23,18 +25,9 @@ FIELDS = frozenset(
     }
 )
 SAFE_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-IMPLEMENTATION_PROFILE = {
-    "I0": "madv2_execute_i0_luna_low",
-    "I1": "madv2_execute_i1_luna_high",
-    "I2": "madv2_execute_i2_luna_xhigh",
-    "I3": "madv2_execute_i3_luna_max",
-}
-AUDIT_PROFILE = {
-    "A0": "madv2_audit_a0_luna_high",
-    "A1": "madv2_audit_a1_luna_xhigh",
-    "A2": "madv2_audit_a2_luna_max",
-}
-THINK_PROFILE = "madv2_think_sol_xhigh"
+IMPLEMENTATION_PROFILE = {tier: BY_ROLE["execute", tier].profile_id for tier in IMPLEMENTATION}
+AUDIT_PROFILE = {tier: BY_ROLE["audit", tier].profile_id for tier in AUDIT}
+THINK_PROFILE = BY_ROLE["think", ""].profile_id
 
 
 class RouteContractError(ValueError):
@@ -84,6 +77,11 @@ def validate_payload(payload: Any) -> dict[str, str]:
         raise RouteContractError("invalid role")
     if payload["profile_id"] != expected_profile:
         raise RouteContractError("profile_id does not match role and tier")
+    tier = payload["implementation"] if role == "execute" else payload["audit_risk"] if role == "audit" else ""
+    try:
+        route_for(role, tier)
+    except ValueError as exc:
+        raise RouteContractError(str(exc)) from exc
     return dict(payload)
 
 

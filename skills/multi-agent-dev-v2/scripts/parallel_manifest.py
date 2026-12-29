@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Canonical manifest and task contracts for controlled parallel V2.1 runs."""
+"""Canonical manifest and task contracts for controlled parallel V2.2 runs."""
 from __future__ import annotations
 import hashlib, json, re, unicodedata
 from dataclasses import dataclass, field, asdict
 from pathlib import PurePosixPath, Path
 from typing import Any, Mapping
 
-CONTRACT_REV = "v2.1.0-controlled-parallel"
+from role_policy import ContractError, check_task
+
+CONTRACT_REV = "v2.2.0-controlled-parallel"
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 ROUTE_STATUSES = {"PROFILE_VERIFIED","EXPLICIT_ROUTE_VERIFIED","ROUTE_UNVERIFIED","ROUTE_MISMATCH"}
@@ -15,10 +17,16 @@ STAGES = {"PRE_CONTRACT","CONTRACT_FROZEN","VERSION_FROZEN","INTEGRATION"}
 RUN_STATES = {"INTAKE","DESIGN_PENDING","SCOPE_FROZEN","DISPATCHABLE","RUNNING","EVIDENCE_COLLECTION","AUDIT_HOLD","READY_TO_MERGE","INTEGRATED","RELEASED","HELD","UNKNOWN","SUPERSEDED","CANCELLED"}
 TASK_STATES = {"PLANNED","LEASED","RUNNING","CHECKPOINTED","WAITING_HANDOFF","AUDIT_PENDING","ACCEPTED","RETRYABLE","FAILED","HELD","UNKNOWN","SUPERSEDED","CANCELLED"}
 
-class ContractError(ValueError): pass
 
 MANIFEST_FIELDS={"contract_rev","run_id","parent_run_id","manifest_revision","manifest_hash","supersedes","goal","non_goals","hard_constraints","rule_sources","base_revision","base_tree_hash","allowed_paths","forbidden_paths","read_paths","D","I","A","stage","owners","task_templates","concurrency_limit","total_agent_limit","evidence_requirements","route_status","hook_status","side_effect_policy","created_by","created_at"}
 TASK_FIELDS={"task_id","role","stage","D","I","A","requested_model","requested_effort","sandbox_mode","read_set","write_set","namespace","dependency_ids","concurrency_group","timeout_seconds","max_retries","side_effect_class","acceptance_checks","evidence_requirements"}
+
+def contains_secret_marker(text: str) -> bool:
+    lowered = text.lower()
+    return any(key in lowered for key in ("api_key", "sendkey", "password", "bearer ")) or bool(
+        re.search(r"(?<![a-z0-9])sk-", lowered)
+    )
+
 
 def strict_loads(text: str) -> Any:
     def pairs(items):
@@ -63,7 +71,7 @@ def validate_path(value: str) -> str:
     if p.is_absolute() or any(part in {".",".."} for part in p.parts): raise ContractError("path must be repo-relative")
     for part in p.parts:
         if part.endswith(("."," ")) or part.upper() in {"CON","PRN","AUX","NUL","COM1","LPT1"}: raise ContractError("unsafe path component")
-    return unicodedata.normalize("NFC", value)
+    return unicodedata.normalize("NFC", p.as_posix())
 
 def _paths(values: list[str]) -> list[str]:
     if not isinstance(values, list): raise ContractError("paths must be arrays")
@@ -85,7 +93,7 @@ class TaskTemplate:
         validate_id(self.task_id,"task_id")
         if self.stage not in STAGES or self.role not in {"think","execute","test","guard","audit","integrate"}: raise ContractError("invalid task role/stage")
         if self.D not in {"D0","D1"} or self.I not in {"I0","I1","I2","I3"} or self.A not in {"A0","A1","A2"}: raise ContractError("invalid D/I/A")
-        if not all(isinstance(value,str) and value for value in (self.requested_model,self.requested_effort,self.sandbox_mode)): raise ContractError("requested route is required")
+        check_task(self)
         if self.side_effect_class not in {"none","local-write","external"}: raise ContractError("invalid side effect class")
         if self.timeout_seconds<=0 or self.max_retries<0: raise ContractError("invalid task limits")
         if self.sandbox_mode=="read-only" and (self.write_set or self.side_effect_class!="none"): raise ContractError("read-only task cannot write or have side effects")
@@ -113,17 +121,22 @@ class ScopeManifest:
         if self.stage not in STAGES or self.D not in {"D0","D1"} or self.I not in {"I0","I1","I2","I3"} or self.A not in {"A0","A1","A2"}: raise ContractError("invalid manifest axes")
         if self.route_status not in ROUTE_STATUSES or self.hook_status not in HOOK_STATUSES: raise ContractError("invalid provenance status")
         _paths(list(self.allowed_paths)); _paths(list(self.forbidden_paths)); _paths(list(self.read_paths))
+        if not self.task_templates: raise ContractError("manifest needs at least one task")
         seen=set()
-        def within(path: str, root: str) -> bool: return path==root or path.startswith(root+"/")
+        def within(path: str, root: str) -> bool:
+            path, root = validate_path(path), validate_path(root)
+            return root == "." or path == root or path.startswith(root + "/")
+        def forbidden_path(path: str) -> bool:
+            return any(within(path.casefold(), root.casefold()) for root in forbidden)
         allowed=list(self.allowed_paths); forbidden=list(self.forbidden_paths); readable=allowed+list(self.read_paths)
         for task in self.task_templates:
             if task.task_id in seen: raise ContractError("duplicate task_id")
             seen.add(task.task_id)
             if task.sandbox_mode=="read-only" and (task.write_set or task.side_effect_class!="none"): raise ContractError("read-only task cannot write or have side effects")
             if any(not any(within(item,root) for root in allowed) for item in task.write_set): raise ContractError("write_set escapes allowed_paths")
-            if any(any(within(item,root) for root in forbidden) for item in task.write_set): raise ContractError("write_set overlaps forbidden_paths")
+            if any(forbidden_path(item) for item in task.write_set): raise ContractError("write_set overlaps forbidden_paths")
             if any(not any(within(item,root) for root in readable) for item in task.read_set): raise ContractError("read_set escapes readable paths")
-            if any(any(within(item,root) for root in forbidden) for item in task.read_set): raise ContractError("read_set overlaps forbidden_paths")
+            if any(forbidden_path(item) for item in task.read_set): raise ContractError("read_set overlaps forbidden_paths")
         for task in self.task_templates:
             if set(task.dependency_ids)-seen: raise ContractError("unknown dependency")
         graph={task.task_id:set(task.dependency_ids) for task in self.task_templates}

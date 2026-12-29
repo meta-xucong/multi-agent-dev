@@ -16,7 +16,7 @@ from handoff_contract import HandoffPacket
 from worker_adapter import WorkerAdapter
 from evidence_index import EvidenceIndex, EvidenceRecord
 from task_scheduler import Scheduler
-from test_parallel_v21 import manifest
+from test_parallel_v21 import manifest, successful_route
 class V21DefectRegressionTests(unittest.TestCase):
     def two_namespace_manifest(self):
         base=manifest()
@@ -152,16 +152,16 @@ class V21DefectRegressionTests(unittest.TestCase):
         m=manifest()
         with tempfile.TemporaryDirectory() as td:
             s=StateStore(Path(td)/"state.sqlite"); s.create_run(m); s.add_tasks("run-1",[m.runtime_task("task-a")])
-            packet={"result_revision":"r","diff_hash":"d"*64,"evidence_refs":["ev-test"],"test_receipts":[{"command":"unit","exit_code":0}]}
+            packet={"result_revision":"r","diff_hash":"d"*64,"artifact_hashes":["a"*64],"evidence_refs":["ev-test"],"test_receipts":[{"command":"unit","exit_code":0}]}
             s.db.execute("UPDATE tasks SET state='AUDIT_PENDING',owner='writer',result_json=? WHERE task_id='task-a'",(json.dumps({"packet":packet}),))
-            def receipt(audit_id, model="gpt-6-luna", effort="high", refs=("ev-test",)):
+            def receipt(audit_id, model="gpt-6.3-astra", effort="high", refs=("ev-test",)):
                 return AuditReceipt(audit_id,"audit",m.manifest_hash(),"task-a","r","d"*64,"PASS","PASS","PASS","EXPLICIT_ROUTE_VERIFIED",(),(),"PASS",{"hook_status":"HOOK_ENFORCED","source":"codex-runtime","observed_model":model,"observed_effort":effort,"evidence_refs":list(refs)},"now","writer").as_dict()
             with self.assertRaises(ContractError):
                 s.store_audit_receipt(receipt("audit-mismatch",model="other-model"))
             with self.assertRaises(ContractError):
                 s.store_audit_receipt(receipt("audit-missing"))
             EvidenceIndex(s).record(EvidenceRecord("ev-test","run-1","TEST_RECEIPT","unittest",m.manifest_hash(),None,"r","a"*64,"unit",0,"now","local","REDACTED","task-a",{}))
-            EvidenceIndex(s).record(EvidenceRecord("ev-route","run-1","ROUTE_PROVENANCE","codex-runtime",m.manifest_hash(),None,"r",None,"route probe",0,"now","local","REDACTED","task-a",{"observed_model":"gpt-6-luna","observed_effort":"high"}))
+            EvidenceIndex(s).record(EvidenceRecord("ev-route","run-1","ROUTE_PROVENANCE","codex-runtime",m.manifest_hash(),None,"r",None,"route probe",0,"now","local","REDACTED","task-a",successful_route()))
             packet["test_receipts"]=[{"command":"uni","exit_code":0}]
             s.db.execute("UPDATE tasks SET result_json=? WHERE task_id='task-a'",(json.dumps({"packet":packet}),))
             with self.assertRaisesRegex(ContractError,"handoff test command lacks persisted evidence"):
@@ -178,16 +178,16 @@ class V21DefectRegressionTests(unittest.TestCase):
             try:
                 handle(s,"init",{"payload":{"manifest":m.payload_without_hash()},"actor_id":"main","idempotency_key":"init"})
                 EvidenceIndex(s).record(EvidenceRecord("ev-test","run-1","TEST_RECEIPT","unittest",m.manifest_hash(),None,"result","a"*64,full_command,0,"now","isolated test","REDACTED","task-a",{}))
-                EvidenceIndex(s).record(EvidenceRecord("ev-route","run-1","ROUTE_PROVENANCE","codex-runtime",m.manifest_hash(),None,"result",None,"route probe",0,"now","synthetic provenance","REDACTED","task-a",{"observed_model":"gpt-6-luna","observed_effort":"high"}))
+                EvidenceIndex(s).record(EvidenceRecord("ev-route","run-1","ROUTE_PROVENANCE","codex-runtime",m.manifest_hash(),None,"result",None,"route probe",0,"now","synthetic provenance","REDACTED","task-a",successful_route()))
                 dispatched=handle(s,"dispatch-next",{"payload":{"run_id":"run-1"},"actor_id":"main"})
                 lease=dispatched["data"]["items"][0]["lease"]; epoch=dispatched["data"]["controller_epoch"]
                 started=handle(s,"bind-start",{"payload":{"task_id":"task-a","lease_id":lease["lease_id"],"controller_epoch":epoch,"fencing_token":lease["fencing_token"]},"expected_revision":s.get_task("task-a")["revision"],"actor_id":"main"})
                 packet=HandoffPacket("task-a","run-1","attempt-1",m.manifest_hash(),started["entity_revision"],lease["lease_id"],"base","result","SUCCEEDED",("src/a.py",),"d"*64,("a"*64,),({"command":"unit","exit_code":0},),("ev-test",),None,{"route_status":"EXPLICIT_ROUTE_VERIFIED"},"HOOK_ENFORCED","WARN",(),(),("audit",),{"tokens":1},("src/a.py",))
                 handed=handle(s,"handoff",{"payload":{"task_id":"task-a","packet":packet.as_dict(),"lease_id":lease["lease_id"],"controller_epoch":epoch,"fencing_token":lease["fencing_token"]},"expected_revision":started["entity_revision"],"actor_id":"main"})
                 self.assertTrue(handed["ok"])
-                receipt=AuditReceipt("audit-full-command","audit",m.manifest_hash(),"task-a","result","d"*64,"PASS","PASS","PASS","EXPLICIT_ROUTE_VERIFIED",(),(),"PASS",{"hook_status":"HOOK_ENFORCED","source":"codex-runtime","observed_model":"gpt-6-luna","observed_effort":"high","evidence_refs":["ev-route"]},"now","main")
+                receipt=AuditReceipt("audit-full-command","audit",m.manifest_hash(),"task-a","result","d"*64,"PASS","PASS","PASS","EXPLICIT_ROUTE_VERIFIED",(),(),"PASS",{"hook_status":"HOOK_ENFORCED","source":"codex-runtime","observed_model":"gpt-6.3-astra","observed_effort":"high","evidence_refs":["ev-route"]},"now","main")
                 with self.assertRaisesRegex(ContractError,"handoff test command lacks persisted evidence"):
-                    handle(s,"attach-receipt",{"payload":{"task_id":"task-a","receipt":receipt.as_dict(),"controller_epoch":epoch,"fencing_token":lease["fencing_token"]},"expected_revision":handed["entity_revision"],"actor_id":"audit"})
+                    handle(s,"attach-receipt",{"payload":{"task_id":"task-a","receipt":receipt.as_dict(),"lease_id":lease["lease_id"],"controller_epoch":epoch,"fencing_token":lease["fencing_token"]},"expected_revision":handed["entity_revision"],"actor_id":"audit"})
                 self.assertEqual(s.get_task("task-a")["state"],"AUDIT_PENDING")
                 self.assertEqual(s.list_receipts("task-a"),[])
                 self.assertFalse(handle(s,"integrate-check",{"payload":{"run_id":"run-1"},"actor_id":"main"})["ok"])

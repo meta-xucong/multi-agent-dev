@@ -22,9 +22,9 @@ def request(**overrides):
     value = {
         "parent_thread_id": "parent-001",
         "task_id": "task-001",
-        "requested_model": "gpt-6-luna",
+        "requested_model": "gpt-6.3-astra",
         "requested_effort": "high",
-        "profile_id": "madv2_execute_i1_luna_high",
+        "profile_id": "madv2_execute_i1_astra_high",
         "hook_status": "HOOK_UNAVAILABLE",
     }
     value.update(overrides)
@@ -38,14 +38,14 @@ def child_started(child_id="child-001"):
             "thread": {
                 "id": child_id,
                 "parentThreadId": "parent-001",
-                "model": "gpt-6-luna",
+                "model": "gpt-6.3-astra",
                 "reasoningEffort": None,
             }
         },
     }
 
 
-def settings(child_id="child-001", model="gpt-6-luna", effort="high"):
+def settings(child_id="child-001", model="gpt-6.3-astra", effort="high"):
     return {
         "method": "thread/settings/updated",
         "params": {
@@ -75,7 +75,7 @@ class RuntimeDispatchTests(unittest.TestCase):
         self.assertFalse(result.admissible)
 
     def test_mismatched_observed_route_blocks(self):
-        result = collect_child_provenance(request(), [child_started(), settings(model="gpt-6-sol", effort="max"), completed()])
+        result = collect_child_provenance(request(), [child_started(), settings(model="other-model"), completed()])
         self.assertEqual(result.route_provenance.route_status, "ROUTE_MISMATCH")
         self.assertIn("ROUTE_MISMATCH", result.blockers)
         self.assertFalse(result.admissible)
@@ -154,7 +154,7 @@ class RuntimeDispatchTests(unittest.TestCase):
     def test_controller_runtime_gate_returns_gate_hold_for_mismatch(self):
         payload = {
             "request": request().__dict__,
-            "events": [child_started(), settings(model="gpt-6-sol", effort="max"), completed()],
+            "events": [child_started(), settings(effort="max"), completed()],
         }
         with tempfile.TemporaryDirectory() as directory:
             state = StateStore(Path(directory) / "state.sqlite")

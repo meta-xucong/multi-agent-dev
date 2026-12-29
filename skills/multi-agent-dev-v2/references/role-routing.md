@@ -2,7 +2,7 @@
 
 Use this reference only for requested multi-agent delegation. The parent `SKILL.md` Scope discipline controls. Do not perform D/I/A classification, profile selection, or provenance collection as ceremony; use only the parts needed to route the requested work. Independent audit is conditional as described in `execution-audit.md`, not an automatic A0 step.
 
-Give every dispatched role the full Scope discipline and current user request. No auditor may require speculative defenses, unrequested hashing, an unproven fallback, or special handling for hypothetical/non-P0 cases; report the finding rather than directing scope expansion.
+Give every dispatched role the full Scope discipline and current request. Require evidence of a failure affecting the requested behavior, an applicable contract or an established P0 before adding special handling. A fallback also needs a proven consumer and call path.
 
 ## Logical roles
 
@@ -14,7 +14,7 @@ Give every dispatched role the full Scope discipline and current user request. N
 | Scope monitor | Independently inspect actual task changes for concrete violations of the requested scope and Scope discipline | Read-only; report to Main; recheck corrections |
 | Audit | Independently compare a fixed version with requirements, diff, tests, and evidence | Read-only; cannot repair or approve its own changes |
 
-Do not keep all roles running permanently. Skip Think when D0; do not create a second Main. If independent dispatch is unavailable, state that audit is not independent.
+Skip Think for a settled D0 decision. Reopen only the affected decision as D1 if evidence contradicts the design, repeated attempts leave the cause unresolved, or Main and Audit disagree materially on root cause. Use PRE_CONTRACT for this reassessment. Pause that writer, have Think analyze the evidence and let Main decide before refreezing the contract as D0. In controller mode use a new manifest for a changed contract. Preserve prior evidence.
 
 ## D/I/A classification
 
@@ -28,25 +28,27 @@ File count, task size, a routine failure, or an agent asking for more effort is 
 
 | Role/profile | Requested model | Requested effort | Use |
 | --- | --- | --- | --- |
-| Think `madv2_think_sol_xhigh` | `gpt-6.1-sol` | `xhigh` | D1 only; isolated reasoning task |
-| Execute I0 `madv2_execute_i0_luna_low` | `gpt-6-luna` | `low` | Every I0 admission condition is evidenced |
-| Execute I1 `madv2_execute_i1_luna_high` | `gpt-6-luna` | `high` | Normal frozen-contract work |
-| Execute I2 `madv2_execute_i2_luna_xhigh` | `gpt-6-luna` | `xhigh` | A specific I2 trigger is recorded |
-| Execute I3 `madv2_execute_i3_luna_max` | `gpt-6-luna` | `max` | Exceptional, human-reviewed I3 only |
-| Audit A0 `madv2_audit_a0_luna_high` | `gpt-6-luna` | `high` | Requested or project-required routine audit |
-| Audit A1 `madv2_audit_a1_luna_xhigh` | `gpt-6-luna` | `xhigh` | Deep cross-boundary/constraint audit |
-| Audit A2 `madv2_audit_a2_luna_max` | `gpt-6-luna` | `max` | Critical acceptance gate |
+| Main / integration | `gpt-6.3-astra` | `max` | Host session |
+| Scope monitor | `gpt-6.3-astra` | `high` | Read-only scope review |
+| Think `madv2_think_astra_max` | `gpt-6.3-astra` | `max` | Initial or reopened D1 decision |
+| Execute I0 `madv2_execute_i0_astra_low` | `gpt-6.3-astra` | `low` | Every I0 admission condition is evidenced |
+| Execute I1 `madv2_execute_i1_astra_high` | `gpt-6.3-astra` | `high` | Normal frozen-contract work |
+| Execute I2 `madv2_execute_i2_astra_xhigh` | `gpt-6.3-astra` | `xhigh` | A specific I2 trigger is recorded |
+| Execute I3 `madv2_execute_i3_astra_max` | `gpt-6.3-astra` | `max` | Exceptional, human-reviewed I3 only |
+| Audit A0 `madv2_audit_a0_astra_high` | `gpt-6.3-astra` | `high` | Requested or project-required routine audit |
+| Audit A1 `madv2_audit_a1_astra_xhigh` | `gpt-6.3-astra` | `xhigh` | Independent review for unresolved cross-boundary risks |
+| Audit A2 `madv2_audit_a2_astra_max` | `gpt-6.3-astra` | `max` | Independent by default for A2 |
 
-The current main session's suggested setting is Luna/high, but this skill cannot change it. Sol is reserved for Think. Never silently substitute a model or effort. See matching TOML templates in `../profiles/`.
+Resolve each request through `python -B scripts/role_policy.py <role> [tier]` from the skill directory. Examples include `think`, `scope_monitor`, `execute I1` and `audit A2`. The policy checks the eight bundled Think, Execute and Audit templates against the corresponding routes. Use the requested access mode as well as model and effort. Direct dispatch of a policy-only role requires explicit settings. Never silently substitute a route.
 
 ## Dispatch contract
 
 The optional pure helper `../scripts/route_contract.py` builds/parses the first non-empty marker line:
 
 ```text
-MAD_ROUTE_V2 {"role":"execute","design_ambiguity":"D0","implementation":"I1","audit_risk":"A0","stage":"CONTRACT_FROZEN","profile_id":"madv2_execute_i1_luna_high","task_id":"task-001","contract_rev":"v2.0.0-route-contract"}
+MAD_ROUTE_V2 {"role":"execute","design_ambiguity":"D0","implementation":"I1","audit_risk":"A0","stage":"CONTRACT_FROZEN","profile_id":"madv2_execute_i1_astra_high","task_id":"task-001","contract_rev":"v2.0.0-route-contract"}
 ```
 
 The marker is routing intent only. It is not a Hook receipt, proof of profile discovery, or runtime model provenance. Role-stage bindings are fixed: Think → `PRE_CONTRACT` and D1; Execute → `CONTRACT_FROZEN` and D0; Audit → `VERSION_FROZEN` and D0. Profile ID must agree with the corresponding I or A tier. Reject malformed, duplicate-key, unknown-field, unsafe task-id, wrong-stage, wrong-profile, and wrong-contract inputs. Unmarked unrelated messages are not errors for the helper.
 
-At every dispatch record the requested profile/explicit model-effort separately from the actual runtime provenance status: `PROFILE_VERIFIED`, `EXPLICIT_ROUTE_VERIFIED`, `ROUTE_UNVERIFIED`, or `ROUTE_MISMATCH`. A profile file or returned receipt is not provenance.
+When route evidence is required, record the request separately from observed runtime provenance using `PROFILE_VERIFIED`, `EXPLICIT_ROUTE_VERIFIED`, `ROUTE_UNVERIFIED`, or `ROUTE_MISMATCH`. A profile file or returned receipt is not provenance.

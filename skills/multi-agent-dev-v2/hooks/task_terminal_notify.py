@@ -218,7 +218,7 @@ def _pending_records(task_hash: str, state_root: Path) -> list[tuple[Path, dict[
 
 def _already_delivered(task_hash: str, state_root: Path) -> bool:
     receipts = state_root / "receipts" / task_hash
-    return receipts.is_dir() and any(receipts.glob("*.json"))
+    return any(_read_json(receipts / (status + ".json")) for status in TERMINAL)
 
 
 def _hook_receipt(payload: dict[str, Any], task_hash: str, status: str, state_root: Path) -> Path:
@@ -227,14 +227,14 @@ def _hook_receipt(payload: dict[str, Any], task_hash: str, status: str, state_ro
     return _path(state_root / "hook-receipts", key)
 
 
-def _fallback(task_hash: str, project: str = ".") -> dict[str, str]:
+def _fallback() -> dict[str, str]:
     return {
         "status": "stopped",
         "title": "多 Agent 任务已中断，等待检查",
         "short": "Codex 多 Agent 任务需要人工查看",
         "message": "任务在发送终态通知前被中断或会话结束，已按 stopped 状态补发提醒。",
         "verification": "",
-        "project": project,
+        "project": "Codex",
     }
 
 
@@ -304,8 +304,7 @@ def _deliver_active(payload: dict[str, Any], event: str, state_root: Path) -> di
         pending_path, item = pending[0]
     elif event in {"Interrupt", "SessionEnd"}:
         pending_path = None
-        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else "."
-        item = _fallback(task_hash, cwd)
+        item = _fallback()
     else:
         return {"continue": True} if event == "Stop" else {}
 
@@ -315,7 +314,9 @@ def _deliver_active(payload: dict[str, Any], event: str, state_root: Path) -> di
         return {"continue": True} if event == "Stop" else {}
     ok, detail = _run_notifier(item, state_root, event)
     if ok:
-        _write_json(receipt, {"status": item["status"], "sent_at": int(time.time())})
+        delivered = {"status": item["status"], "sent_at": int(time.time())}
+        _write_json(state_root / "receipts" / task_hash / (item["status"] + ".json"), delivered)
+        _write_json(receipt, delivered)
         _cleanup(active_path, pending_path)
         return {"continue": True} if event == "Stop" else {}
     if event == "Stop" and not bool(payload.get("stop_hook_active")):
