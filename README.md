@@ -15,7 +15,7 @@
 
 | Skill | 用途 | 模型要求 | 入口 |
 | --- | --- | --- | --- |
-| `multi-agent-dev-v2`（推荐） | 按 D/I/A 风险轴组织主控、思考、执行与独立审计；具有范围纠偏、证据门禁、并发控制和运行时子线程生命周期门禁 | GPT-6 Sol/Luna | [`skills/multi-agent-dev-v2/SKILL.md`](skills/multi-agent-dev-v2/SKILL.md) |
+| `multi-agent-dev-v2`（V2.2，推荐） | 按 D/I/A 风险轴组织主控、思考、执行与独立审计；具有范围纠偏、证据门禁、并发控制和运行时子线程生命周期门禁 | GPT-6.3 Astra | [`skills/multi-agent-dev-v2/SKILL.md`](skills/multi-agent-dev-v2/SKILL.md) |
 | `multi-agent-dev`（V1/兼容） | 按开发文档组织主控、按需思考、最小执行与独立审计，以证据控制范围和验收；长任务按需伴随 `context-lean` | GPT-6 Sol/Luna | [`skills/multi-agent-dev/SKILL.md`](skills/multi-agent-dev/SKILL.md) |
 | `context-lean` | 优化 Codex 长任务的上下文膨胀、主动压缩、压缩前状态保存和压缩后恢复 | GPT-6 | [`skills/context-lean/SKILL.md`](skills/context-lean/SKILL.md) |
 
@@ -43,6 +43,14 @@
 
 ### Codex 技术栈
 
+#### multi-agent-dev-v2（V2.2）
+
+- 主脑和 Think 使用 `gpt-6.3-astra` 的 `max` 档。执行、审计等角色沿用各自的[强度配置](skills/multi-agent-dev-v2/references/role-routing.md)。
+- 使用[启动脚本](skills/multi-agent-dev-v2/README.md#main-session)选择新会话的模型和强度。加载 Skill 不会改变当前会话的设置。
+- `MAD_ROUTE_V2` 表达派发请求。需要验证实际调用时，核对线程设置和执行记录。控制器和 Hook 按需启用。
+
+#### multi-agent-dev（V1 兼容）
+
 - **模型要求**:
   - `gpt-6-sol/xhigh` (思考 Agent，复杂设计决策)
   - `gpt-6-luna/high` (执行 Agent，简单任务)
@@ -65,12 +73,12 @@
 
 ## 关键特性
 
-### Codex 平台 — `multi-agent-dev-v2`（推荐）
+### Codex 平台 — `multi-agent-dev-v2`（V2.2，推荐）
 - **四职责协作模型**: 主控、按需思考、执行、独立审计
 - **D/I/A 风险路由**: 按设计、实现、审计风险选择角色和思考强度
 - **范围与证据门禁**: 防止越界开发、方向漂移和无证据放行
 - **运行时派发门禁**: 校验子线程启动、实际设置、终态和父线程生命周期
-- **ServerChan 微信通知**: 任务终态自动推送
+- **ServerChan 微信通知** 按需启用，区分等待答复和任务结束两类通知。
 
 ### Codex 平台 — `multi-agent-dev`（V1/兼容）
 - **四职责协作模型**: 主控、按需思考、执行、独立审计
@@ -108,9 +116,9 @@
 
 ### Codex 平台
 
-```bash
+```powershell
 # 推荐：只安装 V2（使用 Codex 自带的 skill-installer）
-python "%USERPROFILE%\\.codex\\skills\\.system\\skill-installer\\scripts\\install-skill-from-github.py" --repo meta-xucong/multi-agent-dev --path skills/multi-agent-dev-v2
+python "$HOME\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo meta-xucong/multi-agent-dev --path skills/multi-agent-dev-v2
 
 # 如需兼容旧任务，再单独安装 V1
 codex skills add skills/multi-agent-dev
@@ -120,7 +128,7 @@ codex skills add skills/multi-agent-dev
 # 安装 context-lean
 codex skills add skills/context-lean
 
-# 安装后需要重启 Codex 并通过 /hooks 审阅、信任 Hook 配置
+# 如需启用 Hook，请重启 Codex 并通过 /hooks 审阅、信任相应配置
 ```
 
 ### Claude Code 平台
@@ -163,5 +171,5 @@ ln -s $(pwd)/multi-agent-dev/skills/multi-agent-audit-claude-code ~/.claude/skil
 - Claude Code 2.x + Claude 5 系列  
 
 **前置依赖**:
-- Codex: 用户级 Hook 配置（需重启 Codex 并通过 `/hooks` 信任）
+- Codex V2.2 可直接使用。启用可选 Hook 时才需审阅并信任其配置。
 - Claude Code: 无特殊依赖（原生支持）

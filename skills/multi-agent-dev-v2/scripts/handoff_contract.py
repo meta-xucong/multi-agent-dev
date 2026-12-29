@@ -3,7 +3,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
-from parallel_manifest import ContractError, ROUTE_STATUSES, HOOK_STATUSES, validate_path
+from parallel_manifest import ContractError, ROUTE_STATUSES, HOOK_STATUSES, contains_secret_marker, validate_path
 
 STATUSES={"SUCCEEDED","INCOMPLETE","BLOCKED","FAILED","CANCELLED","UNKNOWN"}
 @dataclass(frozen=True)
@@ -18,6 +18,8 @@ class HandoffPacket:
     write_set: tuple[str,...]=()
     lease_fencing_tokens: dict[str,int]|None=None
     def __post_init__(self):
+        if self.guard_decision not in {"ALLOW", "WARN", "BLOCK", "NEEDS_USER_DECISION"}:
+            raise ContractError("invalid worker guard decision")
         if self.status not in STATUSES: raise ContractError("invalid handoff status")
         if self.audit_receipt is not None: raise ContractError("worker handoff audit_receipt must be null")
         if self.route_provenance.get("route_status") not in ROUTE_STATUSES: raise ContractError("invalid route provenance")
@@ -32,7 +34,7 @@ class HandoffPacket:
         if self.status=="SUCCEEDED" and not self.next_allowed_actions: raise ContractError("succeeded handoff needs next actions")
         if not self.result_revision or not self.diff_hash and not self.artifact_hashes: raise ContractError("handoff result evidence is missing")
         serialized=" ".join(self.assumptions+self.open_questions)
-        if any(marker in serialized.lower() for marker in ("api_key","sendkey","password","bearer ","sk-")): raise ContractError("handoff contains secret-like text")
+        if contains_secret_marker(serialized): raise ContractError("handoff contains secret-like text")
     def as_dict(self):
         return {"task_id":self.task_id,"run_id":self.run_id,"attempt_id":self.attempt_id,"manifest_hash":self.manifest_hash,"state_revision":self.state_revision,"lease_id":self.lease_id,"base_revision":self.base_revision,"result_revision":self.result_revision,"status":self.status,"changed_paths":list(self.changed_paths),"diff_hash":self.diff_hash,"artifact_hashes":list(self.artifact_hashes),"test_receipts":list(self.test_receipts),"evidence_refs":list(self.evidence_refs),"audit_receipt":None,"route_provenance":self.route_provenance,"hook_status":self.hook_status,"guard_decision":self.guard_decision,"assumptions":list(self.assumptions),"open_questions":list(self.open_questions),"next_allowed_actions":list(self.next_allowed_actions),"budget_usage":self.budget_usage,"write_set":list(self.write_set),"lease_fencing_tokens":self.lease_fencing_tokens}
 

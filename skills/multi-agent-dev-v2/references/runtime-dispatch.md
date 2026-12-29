@@ -22,6 +22,7 @@ dispatch request
 
 The controller must not treat a model-generated `spawn_agent` argument as
 observed provenance. It may use that argument as the requested route only.
+Only settings observed between the child start and its first terminal event count. Conflicting partial updates remain conflicts.
 Observed values must come from the child thread's explicit runtime settings
 update event.  Model/effort fields copied into a thread-start event are not
 independent route evidence.  Activity items are accepted only when scoped to
@@ -36,12 +37,12 @@ The statuses below describe the dispatch evidence. Treat them as acceptance gate
 - Observed values differ from the frozen request: `ROUTE_MISMATCH` and hold.
 - Conflicting settings updates, an observed spawn failure, or a parent terminal
   event before child terminal: hold, even if later events look successful.
-- Matching observed values plus a terminal child turn: `EXPLICIT_ROUTE_VERIFIED`.
+- Matching observed settings verify only the route. A failed, cancelled or interrupted turn is terminal and carries `CHILD_UNSUCCESSFUL`. It never qualifies for admission, even when reported inside `turn/completed`.
 - Parent close before child terminal: `PARENT_CLOSE_BEFORE_CHILD_TERMINAL` and hold.
-- A result is admissible only when the child is terminal and route provenance is
+- A result is admissible only when the child completes successfully and route provenance is
   `PROFILE_VERIFIED` or `EXPLICIT_ROUTE_VERIFIED`.
 
-The Hook axis remains separate. A missing or unavailable Hook does not become a
+The request must match a known child profile, its model and its effort. Supply role and access mode to verify the caller’s intended role and sandbox as well. The Hook axis remains separate. A missing or unavailable Hook does not become a
 route pass, and a Hook receipt does not become model/effort provenance.
 
 ## Implementation boundary
@@ -59,3 +60,5 @@ Each live probe must retain the parent and child thread IDs, the settings event,
 the terminal child event, the requested route, the observed route, and the
 resulting route status. A probe that only returns a task name, a Hook receipt,
 or an agent self-report is insufficient.
+
+For V2.2 controller admission, submit the complete successful `runtime-gate` data as the ROUTE_PROVENANCE payload. Match the frozen task ID and profile. The access mode in this result identifies the policy being checked. It does not prove the host applied a sandbox. A controller caller must verify real session settings and Hook evidence independently.

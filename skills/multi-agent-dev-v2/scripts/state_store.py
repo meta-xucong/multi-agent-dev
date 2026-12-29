@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 from parallel_manifest import canonical_json, ContractError, ScopeManifest, TASK_STATES, parse_manifest, validate_id
 from audit_receipt import AuditReceipt
+from runtime_dispatch import validate_dispatch_result
 
 class StateError(RuntimeError): pass
 class StaleRevision(StateError): pass
@@ -192,7 +193,44 @@ class StateStore:
         if side_effect!="none": self.db.execute("INSERT INTO outbox(event_id,side_effect_class,payload_json,created_at) VALUES(?,?,?,?)",(event_id,side_effect,_dump(payload),_now()))
         return event_id
 
+    def _check_task_lease(self, row, actor, lease_id, controller_epoch, fencing_token,
+                          manifest_hash, fencing_tokens):
+        """Check this generation of the entire bundle inside the caller's transaction."""
+        spec = json.loads(row["spec_json"])
+        if manifest_hash is not None and spec["manifest_hash"] != manifest_hash:
+            raise LeaseError("manifest fence mismatch")
+        if lease_id is None:
+            if row["lease_id"] is not None:
+                raise LeaseError("active or stale lease must be presented")
+            return
+        if controller_epoch is None or fencing_token is None or manifest_hash is None:
+            raise LeaseError("epoch, fencing token and manifest hash are required")
+        if row["lease_id"] != lease_id or row["owner"] != actor:
+            raise LeaseError("lease fence or owner mismatch")
+        if controller_epoch != self.current_controller_epoch():
+            raise LeaseError("controller epoch is stale")
+        leases = self.db.execute(
+            "SELECT * FROM leases WHERE task_id=? AND run_id=? AND status='ACTIVE'",
+            (row["task_id"], row["run_id"]),
+        ).fetchall()
+        primary = next((item for item in leases if item["lease_id"] == lease_id), None)
+        if not primary or primary["fencing_token"] != fencing_token:
+            raise LeaseError("lease inactive or fencing token mismatch")
+        names = set(spec.get("namespace") or ("task:" + row["task_id"],))
+        if {item["namespace"] for item in leases} != names:
+            raise LeaseError("incomplete active lease bundle")
+        if len(names) > 1 or fencing_tokens:
+            if not fencing_tokens or set(fencing_tokens) != names:
+                raise LeaseError("all namespace fencing tokens are required")
+            if any(item["fencing_token"] != fencing_tokens[item["namespace"]] for item in leases):
+                raise LeaseError("namespace fencing token mismatch")
+        now = _now()
+        if any(item["expires_at"] <= now or item["owner"] != actor
+               or item["controller_epoch"] != controller_epoch for item in leases):
+            raise LeaseError("lease bundle is expired or stale")
+
     def transition_task(self, task_id: str, expected_revision: int, new_state: str, actor: str, reason: str, payload: dict[str,Any]|None=None, request_key: str|None=None, lease_id: str|None=None, side_effect: str="none", controller_epoch: int|None=None, fencing_token: int|None=None, manifest_hash: str|None=None, fencing_tokens: dict[str,int]|None=None) -> dict[str,Any]:
+        if new_state == "ACCEPTED": raise ContractError("acceptance requires an atomic audit receipt")
         if new_state not in {"PLANNED","LEASED","RUNNING","CHECKPOINTED","WAITING_HANDOFF","AUDIT_PENDING","ACCEPTED","RETRYABLE","FAILED","HELD","UNKNOWN","SUPERSEDED","CANCELLED"}: raise ContractError("invalid task state")
         if new_state in {"RUNNING","CHECKPOINTED","WAITING_HANDOFF","AUDIT_PENDING","ACCEPTED"} and lease_id is None: raise LeaseError("execution transition requires lease fence")
         if side_effect not in {"none","local-write","external"}: raise ContractError("invalid side effect class")
@@ -205,30 +243,13 @@ class StateStore:
             if not row: raise StateError("unknown task")
             if int(row["revision"])!=expected_revision: raise StaleRevision(f"task revision {row['revision']} != {expected_revision}")
             if new_state not in TASK_TRANSITIONS.get(row["state"],set()): raise StateError(f"illegal task transition {row['state']} -> {new_state}")
-            if manifest_hash is not None and json.loads(row["spec_json"]).get("manifest_hash")!=manifest_hash: raise LeaseError("manifest fence mismatch")
-            if lease_id is not None:
-                if controller_epoch is None or fencing_token is None or manifest_hash is None: raise LeaseError("epoch, fencing token and manifest hash are required")
-                if row["lease_id"]!=lease_id: raise LeaseError("lease fence mismatch")
-                lease=self.db.execute("SELECT * FROM leases WHERE lease_id=?",(lease_id,)).fetchone()
-                if not lease or lease["run_id"]!=row["run_id"] or lease["status"]!="ACTIVE" or int(lease["expires_at"])<=_now(): raise LeaseError("lease inactive or expired")
-                if int(controller_epoch)!=self.current_controller_epoch(): raise LeaseError("controller epoch is stale")
-                if int(lease["controller_epoch"])!=controller_epoch: raise LeaseError("controller epoch fence mismatch")
-                if int(lease["fencing_token"])!=fencing_token: raise LeaseError("fencing token mismatch")
-                if lease["owner"]!=actor: raise LeaseError("lease owner mismatch")
-                spec=json.loads(row["spec_json"]); required_namespaces=list(spec.get("namespace") or [lease["namespace"]])
-                if len(required_namespaces)>1:
-                    if not fencing_tokens or set(fencing_tokens)!=set(required_namespaces): raise LeaseError("all namespace fencing tokens are required")
-                for namespace in required_namespaces:
-                    bundle_lease=self.db.execute("SELECT * FROM leases WHERE task_id=? AND namespace=?",(task_id,namespace)).fetchone()
-                    if not bundle_lease or bundle_lease["status"]!="ACTIVE" or int(bundle_lease["expires_at"])<=_now() or bundle_lease["owner"]!=actor or int(bundle_lease["controller_epoch"])!=int(controller_epoch):
-                        raise LeaseError("lease bundle is incomplete or stale")
-                    if len(required_namespaces)>1 and int(bundle_lease["fencing_token"])!=int(fencing_tokens[namespace]):
-                        raise LeaseError("namespace fencing token mismatch")
-            elif row["lease_id"] is not None:
-                raise LeaseError("active or stale lease must be presented")
+            self._check_task_lease(row, actor, lease_id, controller_epoch, fencing_token, manifest_hash, fencing_tokens)
             new_revision=expected_revision+1
             cur=self.db.execute("UPDATE tasks SET state=?,revision=?,result_json=? WHERE task_id=? AND revision=?",(new_state,new_revision,_dump(payload),task_id,expected_revision))
             if cur.rowcount!=1: raise StaleRevision("CAS failed")
+            if new_state == "CANCELLED" and lease_id:
+                self.db.execute("UPDATE leases SET status='REVOKED',revision=revision+1 "
+                                "WHERE task_id=? AND status='ACTIVE'", (task_id,))
             event_payload=dict(payload); event_payload["_fence"]={"lease_id":lease_id,"controller_epoch":controller_epoch,"fencing_token":fencing_token,"manifest_hash":manifest_hash,"fencing_tokens":fencing_tokens} if lease_id is not None else {}
             event_id=self._event(row["run_id"],task_id,new_revision,actor,row["state"],new_state,reason,event_payload,side_effect)
             response={"task_id":task_id,"state":new_state,"revision":new_revision,"event_id":event_id}
@@ -238,6 +259,7 @@ class StateStore:
     def transition_task_chain(self, task_id: str, expected_revision: int, new_states: list[str], actor: str, reason: str, payload: dict[str,Any]|None=None, request_key: str|None=None, request_payload: Any|None=None, lease_id: str|None=None, controller_epoch: int|None=None, fencing_token: int|None=None, manifest_hash: str|None=None, fencing_tokens: dict[str,int]|None=None) -> dict[str,Any]:
         """Apply an ordered handoff state chain in one transaction and one idempotency record."""
         if not new_states: raise ContractError("state chain is empty")
+        if "ACCEPTED" in new_states: raise ContractError("acceptance requires an atomic audit receipt")
         payload=payload or {}
         idem_payload=request_payload if request_payload is not None else {"task_id":task_id,"expected_revision":expected_revision,"new_states":new_states,"actor":actor,"reason":reason,"payload":payload,"lease_id":lease_id,"controller_epoch":controller_epoch,"fencing_token":fencing_token,"manifest_hash":manifest_hash,"fencing_tokens":fencing_tokens}
         self._begin()
@@ -250,23 +272,7 @@ class StateStore:
             if any(state not in TASK_STATES for state in new_states): raise ContractError("invalid task state in chain")
             if any(state in {"RUNNING","CHECKPOINTED","WAITING_HANDOFF","AUDIT_PENDING","ACCEPTED"} for state in new_states) and lease_id is None:
                 raise LeaseError("execution transition requires lease fence")
-            if lease_id is None and row["lease_id"] is not None: raise LeaseError("active or stale lease must be presented")
-            spec=json.loads(row["spec_json"])
-            if manifest_hash is not None and spec.get("manifest_hash")!=manifest_hash: raise LeaseError("manifest fence mismatch")
-            if lease_id is not None:
-                if controller_epoch is None or fencing_token is None or manifest_hash is None: raise LeaseError("epoch, fencing token and manifest hash are required")
-                if row["lease_id"]!=lease_id: raise LeaseError("lease fence mismatch")
-                lease=self.db.execute("SELECT * FROM leases WHERE lease_id=?",(lease_id,)).fetchone()
-                if not lease or lease["run_id"]!=row["run_id"] or lease["status"]!="ACTIVE" or int(lease["expires_at"])<=_now(): raise LeaseError("lease inactive or expired")
-                if int(controller_epoch)!=self.current_controller_epoch() or int(lease["controller_epoch"])!=int(controller_epoch): raise LeaseError("controller epoch fence mismatch")
-                if int(lease["fencing_token"])!=int(fencing_token) or lease["owner"]!=actor: raise LeaseError("lease owner mismatch")
-                required_namespaces=list(spec.get("namespace") or [lease["namespace"]])
-                if len(required_namespaces)>1 and (not fencing_tokens or set(fencing_tokens)!=set(required_namespaces)): raise LeaseError("all namespace fencing tokens are required")
-                for namespace in required_namespaces:
-                    bundle_lease=self.db.execute("SELECT * FROM leases WHERE task_id=? AND namespace=?",(task_id,namespace)).fetchone()
-                    if not bundle_lease or bundle_lease["status"]!="ACTIVE" or int(bundle_lease["expires_at"])<=_now() or bundle_lease["owner"]!=actor or int(bundle_lease["controller_epoch"])!=int(controller_epoch):
-                        raise LeaseError("lease bundle is incomplete or stale")
-                    if len(required_namespaces)>1 and int(bundle_lease["fencing_token"])!=int(fencing_tokens[namespace]): raise LeaseError("namespace fencing token mismatch")
+            self._check_task_lease(row, actor, lease_id, controller_epoch, fencing_token, manifest_hash, fencing_tokens)
             current=row["state"]; revision=expected_revision; events=[]
             for next_state in new_states:
                 if next_state not in TASK_TRANSITIONS.get(current,set()): raise StateError(f"illegal task transition {current} -> {next_state}")
@@ -285,6 +291,30 @@ class StateStore:
         rows=self.db.execute("SELECT task_id,state,revision,owner,lease_id,spec_json FROM tasks WHERE run_id=? ORDER BY task_id",(run_id,)).fetchall()
         return [{"task_id":r["task_id"],"state":r["state"],"revision":r["revision"],"owner":r["owner"],"lease_id":r["lease_id"],"spec":json.loads(r["spec_json"])} for r in rows]
 
+    def can_ready_to_merge(self, run_id: str) -> tuple[bool,list[str]]:
+        run = self.get_run(run_id)
+        if not run: raise StateError("unknown run")
+        tasks=self.list_tasks(run_id); blockers=[]
+        expected = {t["task_id"] for t in json.loads(run["manifest_json"])["task_templates"]}
+        if not expected or {t["task_id"] for t in tasks} != expected:
+            return False, ["INCOMPLETE_TASK_SET"]
+        for item in tasks:
+            if item["state"]!="ACCEPTED":
+                blockers.append(item["task_id"]+":"+item["state"]); continue
+            receipts=self.list_receipts(item["task_id"])
+            if not receipts or receipts[-1]["decision"]!="PASS":
+                blockers.append(item["task_id"]+":AUDIT_REQUIRED"); continue
+            receipt=json.loads(receipts[-1]["receipt_json"])
+            try:
+                self.validate_audit_receipt_binding(receipt)
+            except (StateError, ValueError) as exc:
+                blockers.append(item["task_id"]+":AUDIT_BINDING_REQUIRED")
+                continue
+            provenance=receipt.get("provenance",{})
+            if (any(receipt.get(key)!="PASS" for key in ("scope_result","behavior_result","evidence_result")) or receipt.get("route_result") not in {"PROFILE_VERIFIED","EXPLICIT_ROUTE_VERIFIED"} or provenance.get("hook_status") not in {"HOOK_ENFORCED","HOOK_VERIFIED"} or provenance.get("source") not in {"codex-runtime","profile-runtime","hook-runtime"} or not provenance.get("observed_model") or not provenance.get("observed_effort") or not provenance.get("evidence_refs") or receipt.get("required_corrections")):
+                blockers.append(item["task_id"]+":AUDIT_PROVENANCE_REQUIRED")
+        return (not blockers,blockers)
+
     def transition_run(self, run_id: str, expected_revision: int, new_state: str, actor: str, reason: str, payload: dict[str,Any]|None=None, controller_epoch: int|None=None, manifest_hash: str|None=None):
         payload=payload or {}; self._begin()
         try:
@@ -295,6 +325,10 @@ class StateStore:
             if manifest_hash!=row["manifest_hash"]: raise LeaseError("run manifest fence mismatch")
             if int(row["revision"])!=expected_revision: raise StaleRevision("run revision mismatch")
             if new_state not in RUN_TRANSITIONS.get(row["state"],set()): raise StateError(f"illegal run transition {row['state']} -> {new_state}")
+            if new_state == "READY_TO_MERGE" or (row["state"] == "RUNNING" and new_state == "EVIDENCE_COLLECTION"):
+                ready, blockers = self.can_ready_to_merge(run_id)
+                if not ready:
+                    raise StateError("integration blocked: " + ", ".join(blockers))
             cur=self.db.execute("UPDATE runs SET state=?,revision=? WHERE run_id=? AND revision=?",(new_state,expected_revision+1,run_id,expected_revision))
             if cur.rowcount!=1: raise StaleRevision("run CAS failed")
             event_payload=dict(payload); event_payload["_fence"]={"controller_epoch":controller_epoch,"manifest_hash":manifest_hash}
@@ -317,20 +351,7 @@ class StateStore:
             new_state="RETRYABLE" if row["state"] in {"FAILED","HELD"} else "PLANNED" if row["state"]=="UNKNOWN" else None
             if new_state is None: raise StateError("task is not retryable")
             if new_state not in TASK_TRANSITIONS.get(row["state"],set()): raise StateError("illegal retry transition")
-            if row["lease_id"] is not None:
-                if controller_epoch is None or fencing_token is None or manifest_hash is None: raise LeaseError("epoch, fencing token and manifest hash are required")
-                spec=json.loads(row["spec_json"])
-                if manifest_hash!=spec.get("manifest_hash"): raise LeaseError("manifest fence mismatch")
-                lease=self.db.execute("SELECT * FROM leases WHERE lease_id=?",(row["lease_id"],)).fetchone()
-                if not lease or lease["status"]!="ACTIVE" or int(lease["expires_at"])<=_now(): raise LeaseError("lease inactive or expired")
-                if int(controller_epoch)!=self.current_controller_epoch() or int(lease["controller_epoch"])!=int(controller_epoch): raise LeaseError("controller epoch fence mismatch")
-                if int(lease["fencing_token"])!=int(fencing_token) or lease["owner"]!=actor: raise LeaseError("stale retry fence")
-                required_namespaces=list(spec.get("namespace") or [lease["namespace"]])
-                if len(required_namespaces)>1:
-                    if not fencing_tokens or set(fencing_tokens)!=set(required_namespaces): raise LeaseError("all retry namespace fencing tokens are required")
-                    for namespace in required_namespaces:
-                        bundle_lease=self.db.execute("SELECT * FROM leases WHERE task_id=? AND namespace=?",(task_id,namespace)).fetchone()
-                        if not bundle_lease or bundle_lease["status"]!="ACTIVE" or int(bundle_lease["expires_at"])<=_now() or bundle_lease["owner"]!=actor or int(bundle_lease["controller_epoch"])!=int(controller_epoch) or int(bundle_lease["fencing_token"])!=int(fencing_tokens[namespace]): raise LeaseError("stale retry namespace fence")
+            self._check_task_lease(row, actor, row["lease_id"], controller_epoch, fencing_token, manifest_hash, fencing_tokens)
             self.db.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?)",(attempt_id,task_id,attempts+1,"REQUESTED",_dump({"evidence_refs":list(evidence_refs),"reason":reason}),_now()))
             new_revision=int(row["revision"])+1
             cur=self.db.execute("UPDATE tasks SET state=?,revision=?,result_json=? WHERE task_id=? AND revision=?",(new_state,new_revision,_dump(payload),task_id,int(row["revision"])))
@@ -377,6 +398,11 @@ class StateStore:
         provenance=receipt.get("provenance") or {}
         if provenance.get("observed_model")!=spec.get("requested_model") or provenance.get("observed_effort")!=spec.get("requested_effort"):
             raise ContractError("observed route does not match requested model or effort")
+        handoff_route = packet.get("route_provenance", {})
+        for field in ("model", "effort"):
+            for key in ("requested_" + field, "observed_" + field):
+                if key in handoff_route and handoff_route[key] != spec["requested_" + field]:
+                    raise ContractError("handoff route conflicts with the frozen task")
         refs=set(packet.get("evidence_refs") or ()) | set(provenance.get("evidence_refs") or ())
         if not refs: raise ContractError("PASS requires bound evidence references")
         placeholders=",".join("?" for _ in refs)
@@ -386,16 +412,25 @@ class StateStore:
         for row in rows:
             if row["run_id"]!=task["run_id"] or row["task_id"] not in {None,task["task_id"]} or row["manifest_hash"]!=run["manifest_hash"]:
                 raise ContractError("audit evidence binding mismatch")
+            if row["kind"] == "TEST_RECEIPT" or row["evidence_id"] in provenance.get("evidence_refs", ()):
+                if row["task_id"] != task["task_id"] or row["result_revision"] != packet.get("result_revision"):
+                    raise ContractError("evidence does not match this task result revision")
         route_refs=set(provenance.get("evidence_refs") or ())
         route_ok=False
         for row in rows:
-            if row["evidence_id"] not in route_refs: continue
-            try: route_payload=json.loads(row["payload_json"]).get("payload") or {}
-            except (TypeError,ValueError): route_payload={}
-            if row["source"] in {"codex-runtime","profile-runtime","hook-runtime"} and route_payload.get("observed_model")==spec.get("requested_model") and route_payload.get("observed_effort")==spec.get("requested_effort"):
-                route_ok=True
+            if row["evidence_id"] not in route_refs or row["kind"] != "ROUTE_PROVENANCE": continue
+            route_payload = json.loads(row["payload_json"]).get("payload")
+            if row["source"] != provenance.get("source"):
+                raise ContractError("runtime evidence source mismatch")
+            validate_dispatch_result(route_payload, spec, receipt["route_result"], provenance["hook_status"])
+            route_ok = True
         if not route_ok: raise ContractError("route evidence does not bind observed model or effort")
         test_rows=[row for row in rows if row["kind"]=="TEST_RECEIPT" and row["exit_code"]==0]
+        artifacts = set(packet.get("artifact_hashes", ())) | {packet.get("diff_hash")}
+        for row in test_rows:
+            if (row["base_revision"] is not None and row["base_revision"] != packet.get("base_revision")
+                    or not row["artifact_hash"] or row["artifact_hash"] not in artifacts):
+                raise ContractError("test evidence does not match the submitted artifact")
         for check in spec.get("acceptance_checks",()):
             if not isinstance(check,str) or not check or not any(check==row["command_or_ui_step"] for row in test_rows):
                 raise ContractError("required acceptance check lacks successful evidence")
@@ -405,34 +440,82 @@ class StateStore:
             if not any(test["command"]==row["command_or_ui_step"] for row in test_rows):
                 raise ContractError("handoff test command lacks persisted evidence")
 
-    def store_audit_receipt(self, receipt: dict[str,Any], request_key: str|None=None):
-        required={"audit_id","auditor_actor","target_manifest_hash","target_task_id","target_result_revision","target_diff_hash","decision","writer_actor"}
-        if not required.issubset(receipt): raise ContractError("incomplete audit receipt")
+    def store_audit_receipt(self, receipt: dict[str, Any], request_key: str | None = None, *,
+                            actor=None, expected_revision=None, controller_epoch=None,
+                            fencing_token=None, fencing_tokens=None, lease_id=None):
+        """Record the independent decision and any acceptance in a single CAS transaction."""
+        audit = AuditReceipt(**receipt)
+        payload = dict(operation="attach-receipt", receipt=receipt, actor=actor,
+                       expected_revision=expected_revision, controller_epoch=controller_epoch,
+                       fencing_token=fencing_token, fencing_tokens=fencing_tokens, lease_id=lease_id)
         self._begin()
         try:
-            payload=dict(receipt); replay=self._idem(request_key,payload)
-            if replay is not None: self._finish(True); return replay
-            task=self.db.execute("SELECT * FROM tasks WHERE task_id=?",(receipt["target_task_id"],)).fetchone()
-            if not task: raise StateError("unknown audit task")
-            if task["state"]!="AUDIT_PENDING": raise StateError("audit receipt requires AUDIT_PENDING task")
-            run=self.db.execute("SELECT * FROM runs WHERE run_id=?",(task["run_id"],)).fetchone()
-            if receipt["target_manifest_hash"]!=run["manifest_hash"]: raise ContractError("audit manifest mismatch")
-            result=json.loads(task["result_json"] or "{}"); packet=result.get("packet",{})
-            if str(receipt["target_result_revision"])!=str(packet.get("result_revision")) or receipt["target_diff_hash"]!=packet.get("diff_hash"): raise ContractError("audit target revision or diff mismatch")
-            if receipt["auditor_actor"]==receipt["writer_actor"] or receipt["auditor_actor"]==task["owner"]: raise ContractError("audit actor is not independent")
-            AuditReceipt(**receipt)
+            replay = self._idem(request_key, payload)
+            if replay is not None:
+                self._finish(True)
+                return replay
+            task = self.db.execute("SELECT * FROM tasks WHERE task_id=?", (audit.target_task_id,)).fetchone()
+            if not task or task["state"] != "AUDIT_PENDING":
+                raise StateError("audit receipt requires AUDIT_PENDING task")
+            run = self.get_run(task["run_id"])
             self.validate_audit_receipt_binding(receipt)
-            if receipt["decision"]=="PASS":
-                if any(receipt.get(key)!="PASS" for key in ("scope_result","behavior_result","evidence_result")): raise ContractError("PASS requires all audit dimensions to PASS")
-                if receipt.get("route_result") not in {"PROFILE_VERIFIED","EXPLICIT_ROUTE_VERIFIED"}: raise ContractError("PASS requires verified route")
-                if receipt.get("provenance",{}).get("hook_status") not in {"HOOK_ENFORCED","HOOK_VERIFIED"}: raise ContractError("PASS requires verified hook provenance")
-                if receipt.get("required_corrections"): raise ContractError("PASS has required corrections")
-            self.db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)",(receipt["audit_id"],task["run_id"],task["task_id"],receipt["target_manifest_hash"],str(receipt["target_result_revision"]),receipt["target_diff_hash"],receipt["auditor_actor"],receipt["writer_actor"],receipt["decision"],_dump(receipt),_now()))
-            response={"audit_id":receipt["audit_id"],"decision":receipt["decision"],"task_id":task["task_id"]}; self._store_idem(request_key,payload,response); self._finish(True); return response
-        except Exception: self._finish(False); raise
+            if not actor or actor != audit.auditor_actor or audit.writer_actor != task["owner"]:
+                raise ContractError("audit submitter or writer binding mismatch")
+            designated = json.loads(run["manifest_json"])["owners"].get("audit")
+            if designated and actor != designated:
+                raise ContractError("wrong auditor for this manifest")
+            if type(expected_revision) is not int or expected_revision != task["revision"]:
+                raise StaleRevision("audit revision mismatch")
+            revision = task["revision"]
+            if not task["lease_id"] or not lease_id:
+                raise LeaseError("audit requires the current lease ID")
+            self._check_task_lease(task, task["owner"], lease_id,
+                                   controller_epoch, fencing_token, run["manifest_hash"], fencing_tokens)
+            result = json.loads(task["result_json"])
+            packet = result["packet"]
+            if audit.decision == "PASS":
+                if (packet.get("status") != "SUCCEEDED" or result.get("guard", {}).get("decision") not in {"ALLOW","WARN"}
+                        or packet.get("route_provenance", {}).get("route_status") != audit.route_result
+                        or packet.get("hook_status") != audit.provenance.get("hook_status")):
+                    raise ContractError("audit conflicts with handoff or guard")
+            if self.db.execute("SELECT 1 FROM receipts WHERE receipt_id=?", (audit.audit_id,)).fetchone():
+                raise IdempotencyConflict("audit ID already recorded")
+            self.db.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            (audit.audit_id, task["run_id"], task["task_id"], audit.target_manifest_hash,
+                             str(audit.target_result_revision), audit.target_diff_hash, actor,
+                             audit.writer_actor, audit.decision, _dump(receipt), _now()))
+            stored = {"audit_id":audit.audit_id, "decision":audit.decision, "task_id":task["task_id"]}
+            rework = audit.decision == "REJECT" or bool(audit.required_corrections)
+            next_state = "ACCEPTED" if audit.decision == "PASS" else "HELD" if rework else "AUDIT_PENDING"
+            release = next_state != "AUDIT_PENDING"
+            result["receipt"] = stored
+            cur = self.db.execute(
+                "UPDATE tasks SET state=?,revision=revision+1,result_json=?,lease_id=? "
+                "WHERE task_id=? AND state='AUDIT_PENDING' AND revision=?",
+                (next_state, _dump(result), None if release else lease_id, task["task_id"], revision))
+            if cur.rowcount != 1:
+                raise StaleRevision("audit CAS failed")
+            if release:
+                self.db.execute(
+                    "UPDATE leases SET status='RELEASED',revision=revision+1,stop_evidence=? "
+                    "WHERE task_id=? AND status='ACTIVE'",
+                    ("finished handoff " + audit.audit_id, task["task_id"]))
+            event_data = dict(result, _fence=dict(lease_id=lease_id, controller_epoch=controller_epoch,
+                                                  fencing_token=fencing_token, fencing_tokens=fencing_tokens,
+                                                  manifest_hash=run["manifest_hash"]))
+            event = self._event(task["run_id"], task["task_id"], revision+1, actor, task["state"],
+                                next_state, "audit_" + audit.decision.lower(), event_data)
+            response = dict(task_id=task["task_id"], state=next_state, revision=revision+1,
+                            event_id=event, receipt=stored)
+            self._store_idem(request_key, payload, response)
+            self._finish(True)
+            return response
+        except Exception:
+            self._finish(False)
+            raise
 
     def list_receipts(self, task_id: str):
-        rows=self.db.execute("SELECT * FROM receipts WHERE task_id=? ORDER BY created_at",(task_id,)).fetchall(); return [dict(row) for row in rows]
+        rows=self.db.execute("SELECT * FROM receipts WHERE task_id=? ORDER BY created_at,rowid",(task_id,)).fetchall(); return [dict(row) for row in rows]
 
     def record_notification_intent(self, intent_id: str, idempotency_key: str, payload: dict[str,Any], run_id: str|None=None, task_id: str|None=None):
         now=_now(); self._begin()

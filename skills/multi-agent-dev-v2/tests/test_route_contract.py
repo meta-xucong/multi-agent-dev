@@ -19,7 +19,7 @@ def payload(role: str = "execute", **overrides: str) -> dict[str, str]:
         "implementation": "I1",
         "audit_risk": "A0",
         "stage": "CONTRACT_FROZEN",
-        "profile_id": "madv2_execute_i1_luna_high",
+        "profile_id": "madv2_execute_i1_astra_high",
         "task_id": "task-001",
         "contract_rev": route.CONTRACT_REV,
     }
@@ -60,7 +60,7 @@ class RouteContractTests(unittest.TestCase):
 
     def test_rejects_bad_profile_stage_contract_task_and_unknown_fields(self) -> None:
         invalid = [
-            {**payload(), "profile_id": "madv2_execute_i0_luna_low"},
+            {**payload(), "profile_id": "madv2_execute_i0_astra_low"},
             {**payload(), "stage": "PRE_CONTRACT"},
             {**payload(), "contract_rev": "v1"},
             {**payload(), "task_id": "../unsafe"},

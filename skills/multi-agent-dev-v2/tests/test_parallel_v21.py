@@ -15,9 +15,18 @@ from notification_state import NotificationState
 from worker_adapter import WorkerAdapter, WorkerLaunchTicket
 from evidence_index import EvidenceIndex, EvidenceRecord
 
+def successful_route():
+    import test_runtime_dispatch as runtime
+    from runtime_dispatch import collect_child_provenance
+    return collect_child_provenance(
+        runtime.request(task_id="task-a", hook_status="HOOK_ENFORCED"),
+        [runtime.child_started(), runtime.settings(), runtime.completed()],
+    ).as_dict()
+
+
 def manifest():
-    t1=TaskTemplate("task-a","execute","CONTRACT_FROZEN","D0","I1","A0","gpt-6-luna","high","workspace-write",write_set=("src/a.py",),namespace=("ns-a",),acceptance_checks=("unit",))
-    t2=TaskTemplate("task-b","test","INTEGRATION","D0","I0","A0","gpt-6-luna","low","read-only",read_set=("src/a.py",),dependency_ids=("task-a",))
+    t1=TaskTemplate("task-a","execute","CONTRACT_FROZEN","D0","I1","A0","gpt-6.3-astra","high","workspace-write",write_set=("src/a.py",),namespace=("ns-a",),acceptance_checks=("unit",))
+    t2=TaskTemplate("task-b","test","INTEGRATION","D0","I0","A0","gpt-6.3-astra","high","read-only",read_set=("src/a.py",),dependency_ids=("task-a",))
     return ScopeManifest("run-1","goal",("no external",),({"id":"c1"},),({"id":"r1"},),"base","0"*64,("src",),("secrets",),("src",),"D0","I1","A0","CONTRACT_FROZEN",{"main":"main","integrator":"main","audit":"audit"},(t1,t2),2,4,("tests",))
 
 class ParallelV21Tests(unittest.TestCase):
@@ -109,7 +118,7 @@ class ParallelV21Tests(unittest.TestCase):
     def test_profile_capability_discovery_is_read_only(self):
         from capability_registry import CapabilityRegistry
         root=Path(__file__).resolve().parents[1]/"profiles"; registry=CapabilityRegistry.from_profiles(root)
-        item=registry.get("madv2_execute_i1_luna_high"); self.assertIsNotNone(item); self.assertEqual(item.model,"gpt-6-luna")
+        item=registry.get("madv2_execute_i1_astra_high"); self.assertIsNotNone(item); self.assertEqual(item.model,"gpt-6.3-astra")
         self.assertEqual(registry.require(item.profile_id,item.model,item.effort,item.sandbox_mode).profile_id,item.profile_id)
 
     def test_task_spec_freeze_keeps_manifest_binding(self):
@@ -126,21 +135,21 @@ class ParallelV21Tests(unittest.TestCase):
             raw=m.payload_without_hash(); init=handle(s,"init",{"payload":{"manifest":raw},"actor_id":"main","idempotency_key":"init"})
             self.assertTrue(init["ok"])
             EvidenceIndex(s).record(EvidenceRecord("ev-1","run-1","TEST_RECEIPT","unittest",m.manifest_hash(),None,"result","a"*64,"unit",0,"2026-09-27T00:00:00Z","local deterministic probe","REDACTED","task-a",{"acceptance":"unit"}))
-            EvidenceIndex(s).record(EvidenceRecord("ev-route","run-1","ROUTE_PROVENANCE","codex-runtime",m.manifest_hash(),None,None,None,"route probe",0,"2026-09-27T00:00:00Z","local isolated provenance","REDACTED","task-a",{"observed_model":"gpt-6-luna","observed_effort":"high"}))
+            EvidenceIndex(s).record(EvidenceRecord("ev-route","run-1","ROUTE_PROVENANCE","codex-runtime",m.manifest_hash(),None,"result",None,"route probe",0,"2026-09-27T00:00:00Z","local isolated provenance","REDACTED","task-a",successful_route()))
             dispatched=handle(s,"dispatch-next",{"payload":{"run_id":"run-1"},"actor_id":"main"})
             item=dispatched["data"]["items"][0]; task=s.get_task("task-a"); epoch=dispatched["data"]["controller_epoch"]; fence=item["lease"]["fencing_token"]
             started=handle(s,"bind-start",{"payload":{"task_id":"task-a","lease_id":item["lease"]["lease_id"],"controller_epoch":epoch,"fencing_token":fence},"expected_revision":task["revision"],"actor_id":"main"})
             packet=self.packet("EXPLICIT_ROUTE_VERIFIED"); packet=HandoffPacket(**{**packet.__dict__,"manifest_hash":m.manifest_hash(),"state_revision":started["entity_revision"],"lease_id":item["lease"]["lease_id"],"hook_status":"HOOK_ENFORCED"})
             handoff=handle(s,"handoff",{"payload":{"task_id":"task-a","packet":packet.as_dict(),"lease_id":item["lease"]["lease_id"],"controller_epoch":epoch,"fencing_token":fence},"expected_revision":started["entity_revision"],"actor_id":"main"})
-            receipt=AuditReceipt("audit-1","audit",m.manifest_hash(),"task-a","result","d"*64,"PASS","PASS","PASS","EXPLICIT_ROUTE_VERIFIED",(),(),"PASS",{"hook_status":"HOOK_ENFORCED","source":"codex-runtime","observed_model":"gpt-6-luna","observed_effort":"high","evidence_refs":["ev-route"]}, "now","main")
-            self.assertTrue(handoff["ok"]); accepted=handle(s,"attach-receipt",{"payload":{"task_id":"task-a","receipt":receipt.as_dict(),"controller_epoch":epoch,"fencing_token":fence},"expected_revision":handoff["entity_revision"],"actor_id":"audit"})
+            receipt=AuditReceipt("audit-1","audit",m.manifest_hash(),"task-a","result","d"*64,"PASS","PASS","PASS","EXPLICIT_ROUTE_VERIFIED",(),(),"PASS",{"hook_status":"HOOK_ENFORCED","source":"codex-runtime","observed_model":"gpt-6.3-astra","observed_effort":"high","evidence_refs":["ev-route"]}, "now","main")
+            self.assertTrue(handoff["ok"]); accepted=handle(s,"attach-receipt",{"payload":{"task_id":"task-a","receipt":receipt.as_dict(),"lease_id":item["lease"]["lease_id"],"controller_epoch":epoch,"fencing_token":fence},"expected_revision":handoff["entity_revision"],"actor_id":"audit"})
             self.assertTrue(accepted["ok"]); ready=handle(s,"integrate-check",{"payload":{"run_id":"run-1"},"actor_id":"main"}); self.assertTrue(ready["ok"]); s.close()
 
     def test_scope_and_read_only_contracts(self):
         with self.assertRaises(ContractError):
-            TaskTemplate("bad","test","INTEGRATION","D0","I0","A0","m","low","read-only",write_set=("src/x",))
+            TaskTemplate("bad","test","INTEGRATION","D0","I0","A0","gpt-6.3-astra","high","read-only",write_set=("src/x",))
         with self.assertRaises(ContractError):
-            ScopeManifest(**{**manifest().__dict__,"task_templates":(TaskTemplate("bad","execute","CONTRACT_FROZEN","D0","I1","A0","m","high","workspace-write",write_set=("outside/x",)),)})
+            ScopeManifest(**{**manifest().__dict__,"task_templates":(TaskTemplate("bad","execute","CONTRACT_FROZEN","D0","I1","A0","gpt-6.3-astra","high","workspace-write",write_set=("outside/x",)),)})
 
     def test_notification_state_is_idempotent_and_replayable(self):
         with tempfile.TemporaryDirectory() as td:

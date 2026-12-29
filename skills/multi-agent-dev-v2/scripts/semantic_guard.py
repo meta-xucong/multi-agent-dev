@@ -16,7 +16,14 @@ def inspect_handoff(packet: HandoffPacket, current_manifest_hash: str, retry_cou
     if packet.open_questions: reasons.append("MISSING_EVIDENCE"); findings.append("open questions remain")
     if not packet.changed_paths and not packet.artifact_hashes: reasons.append("MISSING_EVIDENCE")
     if retry_count and not packet.evidence_refs: reasons.append("RETRY_WITHOUT_NEW_EVIDENCE")
-    return GuardDecision(guard_id=hashlib.sha256((packet.task_id+packet.result_revision).encode()).hexdigest()[:16],target_type="handoff",target_id=packet.task_id,manifest_hash=packet.manifest_hash,state_revision=packet.state_revision,decision=decide(reasons,retry_count),reason_codes=tuple(dict.fromkeys(reasons)),findings=tuple(findings),evidence_refs=packet.evidence_refs,checked_paths=packet.changed_paths,checked_diff_hash=packet.diff_hash,route_status=packet.route_provenance.get("route_status","ROUTE_UNVERIFIED"),hook_status=packet.hook_status,created_at=datetime.now(timezone.utc).isoformat())
+    if packet.guard_decision == "BLOCK":
+        reasons.append("CONTRACT_MISMATCH")
+        findings.append("worker reported a blocking guard")
+    decision = decide(reasons, retry_count)
+    if packet.guard_decision == "NEEDS_USER_DECISION" and decision != "BLOCK":
+        decision = "NEEDS_USER_DECISION"
+        findings.append("worker requires a user decision")
+    return GuardDecision(guard_id=hashlib.sha256((packet.task_id+packet.result_revision).encode()).hexdigest()[:16],target_type="handoff",target_id=packet.task_id,manifest_hash=packet.manifest_hash,state_revision=packet.state_revision,decision=decision,reason_codes=tuple(dict.fromkeys(reasons)),findings=tuple(findings),evidence_refs=packet.evidence_refs,checked_paths=packet.changed_paths,checked_diff_hash=packet.diff_hash,route_status=packet.route_provenance.get("route_status","ROUTE_UNVERIFIED"),hook_status=packet.hook_status,created_at=datetime.now(timezone.utc).isoformat())
 
 def packet_from_dict(value: dict) -> HandoffPacket:
     data=dict(value)

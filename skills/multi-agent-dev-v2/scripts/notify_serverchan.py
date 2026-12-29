@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Send one V2 terminal notification via ServerChan with local idempotency receipts."""
+"""V2.2 task outcomes and separate, minimal wait notices with local deduplication."""
 
 from __future__ import annotations
 
@@ -23,7 +23,8 @@ API_TEMPLATE = "https://sctapi.ftqq.com/{sendkey}.send"
 SECRET_FILE = Path.home() / ".codex" / "secrets" / "serverchan_sendkey.txt"
 STATE_DIR = Path.home() / ".codex" / "state" / "multi-agent-dev-v2"
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-STATUSES = ("done", "blocked", "stopped")
+TERMINAL = ("done", "blocked", "stopped")
+STATUSES = (*TERMINAL, "waiting")
 
 
 def _normalize(value: str) -> str:
@@ -90,7 +91,7 @@ def build_message(args: argparse.Namespace) -> str:
     lines = [
         f"Project: `{project_name}`",
         f"Status: `{args.status}`",
-        f"Summary: {args.message.strip() or 'The multi-agent task has stopped.'}",
+        f"Summary: {args.message.strip()}",
     ]
     if args.verification.strip():
         lines.append(f"Verification: {args.verification.strip()}")
@@ -114,11 +115,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task-id", default="", help="Optional local-only idempotency key; never sent to ServerChan.")
     parser.add_argument("--register-active", action="store_true", help="Ask an installed PreToolUse hook to register this session locally.")
+    parser.add_argument("--wait-id", default="", help="Local event key required only for waiting.")
     parser.add_argument("--project", default=".")
     parser.add_argument("--status", choices=STATUSES)
     parser.add_argument("--title", default="多 Agent 任务状态通知")
     parser.add_argument("--short", default="Codex 多 Agent 开发任务状态更新")
-    parser.add_argument("--message", default="The multi-agent task has stopped.")
+    parser.add_argument("--message", default="")
     parser.add_argument("--verification", default="")
     parser.add_argument("--timeout", type=int, default=10)
     parser.add_argument("--retries", type=int, default=3)
@@ -142,20 +144,38 @@ def main(argv: list[str]) -> int:
     if args.status not in STATUSES:
         print(json.dumps({"ok": False, "error": "status_required"}), file=sys.stderr)
         return 2
+    waiting = args.status == "waiting"
+    if (waiting and (not args.task_id or not SAFE_ID.fullmatch(args.wait_id))) or (not waiting and args.wait_id):
+        print(json.dumps({"ok": False, "error": "waiting_requires_task_and_wait_ids"}), file=sys.stderr)
+        return 2
+    if waiting:
+        # Never forward the question, project, local identifiers or caller-supplied context.
+        args.title = args.short = args.message = "Codex is waiting for your reply."
+        args.verification = ""
+        args.project = "Codex"
+    if not args.message.strip():
+        args.message = {"done": "The multi-agent task is complete.",
+                        "blocked": "The multi-agent task is blocked.",
+                        "stopped": "The multi-agent task has stopped."}[args.status]
     if args.status == "done" and not args.verification.strip():
         print(json.dumps({"ok": False, "error": "done_requires_verification"}), file=sys.stderr)
         return 2
     body = build_message(args)
     state_dir = args.state_dir.expanduser()
-    receipt_path = _receipt_path(state_dir, args.task_id, args.status) if args.task_id else None
-    if receipt_path is not None and _read_json(receipt_path):
-        print(json.dumps({"ok": True, "already_sent": True}))
-        return 0
+    receipt_path = None
+    if args.task_id:
+        terminal_paths = [_receipt_path(state_dir, args.task_id, status) for status in TERMINAL]
+        receipt_path = _receipt_path(state_dir, args.task_id, args.status)
+        if waiting:
+            receipt_path = _receipt_path(state_dir / "waits", args.task_id, hashlib.sha256(args.wait_id.encode()).hexdigest())
+        if any(_read_json(path) for path in terminal_paths) or (waiting and _read_json(receipt_path)):
+            print(json.dumps({"ok": True, "already_sent": True}))
+            return 0
     if args.dry_run:
         print(json.dumps({"dry_run": True, "title": args.title, "short": args.short, "desp": body}, ensure_ascii=False))
         return 0
 
-    pending_path = _pending_path(state_dir, args.task_id, args.status) if args.task_id else None
+    pending_path = _pending_path(state_dir, args.task_id, args.status) if args.task_id and not waiting else None
     if pending_path is not None:
         _write_pending(
             pending_path,
@@ -163,7 +183,7 @@ def main(argv: list[str]) -> int:
                 "status": args.status,
                 "title": args.title,
                 "short": args.short,
-                "message": args.message.strip() or "The multi-agent task has stopped.",
+                "message": args.message.strip(),
                 "verification": args.verification.strip(),
                 "project": args.project,
                 "updated_at": int(time.time()),
